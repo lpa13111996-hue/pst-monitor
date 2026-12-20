@@ -168,10 +168,11 @@ function render() {
   }
   if (!USER) { m.innerHTML = loginHtml(); bindLogin(); return; }
   const banner = ERR ? `<div class="banner ${navigator.onLine ? "err" : ""}">${E(ERR)}</div>` : "";
-  m.innerHTML = banner + ({today: todayHtml, gantt: ganttHtml, tasks: tasksHtml, projects: projectsHtml, settings: () => setupHtml(false)}[VIEW] || todayHtml)();
+  m.innerHTML = banner + ({today: todayHtml, gantt: ganttHtml, tasks: tasksHtml, projects: projectsHtml, ask: askHtml, settings: () => setupHtml(false)}[VIEW] || todayHtml)();
   bindCommon();
   if (VIEW === "gantt") scrollGanttToToday();
   if (VIEW === "settings") bindSetup();
+  if (VIEW === "ask") bindAsk();
 }
 
 function taskRow(k, extra) {
@@ -345,6 +346,101 @@ function projectsHtml() {
   return h;
 }
 
+// ---------------------------------------------------------------- 🤖 Ask Claude (uses the Claude app / subscription)
+const PRESETS = [
+  ["📅", "Plan my day", "Plan my day for today: time slots from 8:30 to 17:30, most urgent first. Then group what I must ask each person into ONE combined message per person (ready to send on WhatsApp)."],
+  ["🔔", "Who to chase", "Which tasks are waiting or late because of other people (suppliers, customers, colleagues, workshop)? For each person/company write ONE short polite chase message I can send now. Include ref numbers."],
+  ["⚠️", "Risk check", "Which projects or tasks are at risk of missing their deadline or planned delivery? Explain why in one line each and what I should do today to recover. Most serious first."],
+  ["📊", "Report for Boss", "Write a short weekly status report for my Boss: per project one line (status, what was done, next step, any problem). Then a short list of decisions or help I need from him."],
+  ["🗓️", "This week", "Make my plan for the rest of this week, day by day, using deadlines, start dates and waiting items. Put big tasks early enough."],
+];
+function shortDate(s) { const d = D(s); return d ? `${d.getDate()} ${MO[d.getMonth()]}` : ""; }
+function buildContext(onlyProject) {
+  const t = TODAY();
+  const ts = visibleTasks().filter(k => !k.done && (!onlyProject || k.project === onlyProject));
+  ts.sort((a, b) => (span(a)[1] || 9e15) - (span(b)[1] || 9e15));
+  const lines = [];
+  for (const k of ts.slice(0, 90)) {
+    const [s, d] = span(k);
+    const bits = [k.project ? "PST-" + k.project : "", k.text, "who:" + (k.person || "-"), "status:" + sText(k)];
+    if (d) bits.push((s && s < d ? `start ${shortDate(iso(s))} ` : "") + "deadline " + shortDate(k.due) + (isLate(k) ? ` (LATE ${diff(t, d)}d)` : ""));
+    else bits.push("no deadline");
+    if (isWaiting(k) && k.followUp) bits.push("follow-up " + shortDate(k.followUp) + (followDue(k) ? " (DUE)" : ""));
+    if (k.ref) bits.push("ref " + k.ref);
+    if (k.eta) bits.push("ETA " + shortDate(k.eta));
+    if (k.note) bits.push("note: " + String(k.note).replace(/\s+/g, " ").slice(0, 110));
+    lines.push("- " + bits.filter(Boolean).join(" | "));
+  }
+  if (ts.length > 90) lines.push(`(+${ts.length - 90} more tasks not listed)`);
+  const pl = [];
+  if (seeAll()) {
+    let ps = projects().filter(p => OPEN.includes(p.status) && (!onlyProject || p.code === onlyProject));
+    if (onlyProject && !ps.length) ps = projects().filter(p => p.code === onlyProject);
+    for (const p of ps.slice(0, 60)) {
+      const b = [`PST-${p.code} ${p.name}`, custName(p.customerNo), p.status, p.priority ? p.priority + " prio" : ""];
+      if (p.nextAction) b.push("next: " + p.nextAction);
+      if (p.waitingOn) b.push("waiting: " + p.waitingOn);
+      if (p.poNo) b.push("PO " + p.poNo);
+      if (p.requiredDate) b.push("required " + shortDate(p.requiredDate));
+      if (p.plannedDelivery) b.push("delivery " + shortDate(p.plannedDelivery));
+      if (onlyProject) {
+        if (p.notes) b.push("notes: " + String(p.notes).replace(/\s+/g, " ").slice(0, 300));
+        if (seeCost() && p.costing && (p.costing.sell || p.costing.cost)) b.push(`sell ${p.costing.sell || "-"} / cost ${p.costing.cost || "-"} ${p.costing.currency || ""}`);
+        (p.items || []).slice(0, 25).forEach(i => b.push(`item: ${i.desc || i.description || ""} ${[i.supplier, i.po, i.status].filter(Boolean).join(" ")}`));
+      }
+      pl.push("- " + b.filter(Boolean).join(" | "));
+    }
+  }
+  return `Today is ${fmt(t)} ${t.getFullYear()}. I am ${USER?.name || "the engineer"} at PS Technology & System Solutions (PST), Singapore — offshore/marine hydraulic power units. ` +
+    `Data below is from my PST Project Manager (exported ${SYNCED ? new Date(SYNCED).toLocaleString() : "?"}).\n\n` +
+    `OPEN TASKS${onlyProject ? " (project PST-" + onlyProject + ")" : ""}:\n${lines.join("\n") || "(none)"}\n\n` +
+    (pl.length ? `OPEN PROJECTS:\n${pl.join("\n")}\n\n` : "");
+}
+function buildPrompt(question, onlyProject) {
+  return buildContext(onlyProject) + `QUESTION: ${question}\n\n` +
+    `Answer in Burmese (keep names, PST codes, part numbers and draft messages to others in English). Short, for a phone screen. Use only this data; say if something is missing.`;
+}
+async function askClaude(question, onlyProject) {
+  const prompt = buildPrompt(question, onlyProject);
+  try { await navigator.clipboard.writeText(prompt); } catch (e) {}
+  LS.set("pst.lastq", question);
+  const url = "https://claude.ai/new?q=" + encodeURIComponent(prompt);
+  if (url.length > 15000) {                   // very long: use the Android share sheet instead of a link
+    if (navigator.share) { try { await navigator.share({text: prompt}); return; } catch (e) { if (e.name === "AbortError") return; } }
+  }
+  if (/Android/i.test(navigator.userAgent)) {
+    // open the Claude app itself (package com.anthropic.claude); if it can't, Chrome opens claude.ai instead
+    location.href = "intent://claude.ai/new?q=" + encodeURIComponent(prompt) +
+      "#Intent;scheme=https;package=com.anthropic.claude;S.browser_fallback_url=" + encodeURIComponent(url) + ";end";
+    return;
+  }
+  location.href = url;
+}
+async function shareClaude(question, onlyProject) {
+  const prompt = buildPrompt(question, onlyProject);
+  try { await navigator.clipboard.writeText(prompt); } catch (e) {}
+  if (navigator.share) { try { await navigator.share({text: prompt}); } catch (e) {} }
+  else alert("Copied. Open Claude and paste.");
+}
+function askHtml() {
+  const ts = visibleTasks().filter(k => !k.done);
+  let h = `<div class="card"><b>🤖 Ask Claude</b><div class="muted">Opens your Claude app with today's PST data and the question already filled in — just press send. Press ◀ Back to return here.</div></div>`;
+  h += `<div class="card">` + PRESETS.map(([i, l, q], n) => `<div class="row" data-ask="${n}"><div class="ic">${i}</div><div class="m"><div class="x">${E(l)}</div><div class="s">${E(q.slice(0, 90))}…</div></div><div class="ic">›</div></div>`).join("") + `</div>`;
+  h += `<h3>✏️ My own question</h3><div class="card"><textarea id="askq" rows="3" style="width:100%;font-size:15px;padding:8px;border:1px solid #cdd6df;border-radius:8px" placeholder="e.g. What should I ask Yuki today? / Which supplier is slowest?">${E(LS.get("pst.askdraft", ""))}</textarea>
+    <button class="btn" id="bask">Ask Claude</button><button class="btn sec" id="bshare">Share to… (if Claude does not open)</button></div>`;
+  h += `<p class="muted">Sends ${ts.length} open tasks${seeAll() ? " and open projects" : ""}. Cost / margin are not sent. The text is also copied — if Claude opens empty, long-press the message box → Paste.</p>`;
+  return h;
+}
+function bindAsk() {
+  document.querySelectorAll("[data-ask]").forEach(el => el.onclick = () => askClaude(PRESETS[+el.dataset.ask][2]));
+  const q = $("#askq");
+  if (q) {
+    q.oninput = () => LS.set("pst.askdraft", q.value);
+    $("#bask").onclick = () => { if (q.value.trim()) askClaude(q.value.trim()); };
+    $("#bshare").onclick = () => { if (q.value.trim()) shareClaude(q.value.trim()); };
+  }
+}
+
 // ---------------------------------------------------------------- detail sheets
 function openSheet(html) { $("#sheet").innerHTML = `<div class="grab"></div>` + html; $("#sheet").classList.add("on"); $("#shade").classList.add("on"); $("#sheet").scrollTop = 0; bindSheet(); }
 function closeSheet() { $("#sheet").classList.remove("on"); $("#shade").classList.remove("on"); }
@@ -392,7 +488,9 @@ function projectSheet(code) {
     ${Array.isArray(phases) && phases.length ? `<h3>Phases</h3><div class="card">${phases.map(ph => `<div class="row"><div class="m"><div class="x">${E(ph.name)}</div><div class="s">${fmt(D(ph.start))} → ${fmt(D(ph.end))}</div></div></div>`).join("")}</div>` : ""}
     ${ts.length ? `<h3>Tasks (${ts.filter(k => !k.done).length} open)</h3><div class="card">${ts.map(k => taskRow(k)).join("")}</div>` : ""}
     ${items.length ? `<h3>Items (${items.length})</h3><div class="card">${items.map(i => `<div class="row"><div class="m"><div class="x">${E(i.desc || i.description || "")}</div><div class="s">${E([i.supplier, i.po, i.status].filter(Boolean).join(" · "))}</div></div></div>`).join("")}</div>` : ""}
+    <button class="btn sec" id="baskp">🤖 Ask Claude: status summary of this project</button>
     <button class="btn" data-close>Close</button>`);
+  $("#baskp").onclick = () => askClaude(`Give me a status summary of project PST-${code}: where it stands, what is late or waiting, risks, and the next 3 actions with who does them. Then a 4-line update I can send to the customer.`, code);
 }
 
 // ---------------------------------------------------------------- login / setup screens
