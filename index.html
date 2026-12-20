@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#1F3864">
+<title>PST Monitor</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
+<style>
+:root{--blue:#1F3864;--blue2:#2E5597;--grey:#66717a;--line:#e3e8ee;--bg:#f4f6f9;--red:#C0392B;--orange:#E07B00;--card:#fff}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;height:100%;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:#1e2a33;font-size:15px}
+header{position:sticky;top:0;z-index:20;background:var(--blue);color:#fff;padding:10px 12px calc(10px) 12px;display:flex;align-items:center;gap:10px}
+header img{width:30px;height:30px;border-radius:6px;background:#fff}
+header .t{flex:1;min-width:0}
+header .t b{display:block;font-size:16px}
+header .t small{opacity:.8;font-size:11.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:block}
+header button{background:rgba(255,255,255,.15);color:#fff;border:0;border-radius:8px;padding:7px 10px;font-size:15px}
+main{padding:10px 10px 80px}
+nav{position:fixed;bottom:0;left:0;right:0;background:#fff;border-top:1px solid var(--line);display:flex;z-index:30;padding-bottom:env(safe-area-inset-bottom)}
+nav button{flex:1;border:0;background:none;padding:8px 0 9px;font-size:11.5px;color:var(--grey)}
+nav button span{display:block;font-size:20px;line-height:24px}
+nav button.on{color:var(--blue);font-weight:600}
+.card{background:var(--card);border-radius:12px;padding:10px 12px;margin:0 0 10px;box-shadow:0 1px 2px rgba(0,0,0,.06)}
+h3{margin:14px 2px 6px;font-size:14.5px}
+.row{display:flex;gap:8px;align-items:flex-start;padding:9px 2px;border-bottom:1px solid var(--line)}
+.row:last-child{border-bottom:0}
+.row .ic{width:26px;text-align:center;flex:none}
+.row .m{flex:1;min-width:0}
+.row .m .x{font-weight:500}
+.row .m .s{color:var(--grey);font-size:12.5px;margin-top:2px}
+.pill{display:inline-block;border-radius:10px;padding:1px 7px;font-size:11.5px;margin-right:4px;background:#eef2f7;color:var(--blue)}
+.late{color:var(--red)} .orange{color:var(--orange)}
+.chips{display:flex;gap:6px;overflow-x:auto;padding:2px 0 8px;scrollbar-width:none}
+.chips::-webkit-scrollbar{display:none}
+.chip{flex:none;border:1px solid #cdd6df;background:#fff;border-radius:16px;padding:5px 11px;font-size:13px;color:#33414c}
+.chip.on{background:var(--blue);border-color:var(--blue);color:#fff}
+select,input{font-size:15px;padding:8px;border:1px solid #cdd6df;border-radius:8px;background:#fff;width:100%}
+.btn{display:block;width:100%;border:0;border-radius:10px;padding:12px;background:var(--blue);color:#fff;font-size:16px;margin-top:10px}
+.btn.sec{background:#e7ecf4;color:var(--blue)}
+.muted{color:var(--grey);font-size:12.5px}
+.banner{background:#fff4e3;color:#8a5200;border-radius:10px;padding:8px 10px;font-size:13px;margin-bottom:10px}
+.banner.err{background:#fdecea;color:var(--red)}
+/* gantt */
+.gwrap{background:#fff;border-radius:12px;overflow:auto;max-height:calc(100vh - 210px);position:relative;box-shadow:0 1px 2px rgba(0,0,0,.06)}
+.gin{position:relative}
+.ghead{position:sticky;top:0;z-index:5;display:flex;background:#e7ecf4;height:40px}
+.gcorner{position:sticky;left:0;z-index:6;background:#e7ecf4;flex:none;font-size:12px;font-weight:600;color:var(--blue);padding:4px 6px;display:flex;align-items:flex-end;border-right:1px solid #c9d3db}
+.gday{flex:none;text-align:center;font-size:10.5px;color:var(--blue);border-left:1px solid #d6dde4;padding-top:3px;line-height:15px}
+.gday.we{background:#dde3ea}.gday.td{background:#ffd9a6;color:#a35400;font-weight:700}
+.grow{display:flex;height:36px;border-bottom:1px solid #f0f2f4;position:relative}
+.grow.grp{background:#eef3fa;height:36px}
+.glab{position:sticky;left:0;z-index:3;background:inherit;background-color:#fff;flex:none;font-size:12px;padding:3px 6px;border-right:1px solid #c9d3db;overflow:hidden;line-height:15px}
+.grow.grp .glab{background-color:#eef3fa;font-weight:700;color:var(--blue);font-size:12.5px;display:flex;align-items:center}
+.glab .a{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.glab .b{font-size:10.5px;color:var(--grey);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.gbg{position:absolute;top:0;bottom:0;pointer-events:none}
+.bar{position:absolute;top:8px;height:20px;border-radius:5px;font-size:10.5px;color:#fff;padding:2px 5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;line-height:16px}
+.bar.str{color:#1e2a33;background-image:repeating-linear-gradient(135deg,rgba(0,0,0,.18) 0 2px,transparent 2px 7px)}
+.bar.done{background:#d5dbe0!important;color:#7d878f;text-decoration:line-through}
+.bar.ol{outline:2px solid var(--orange)}
+.tail{position:absolute;top:13px;height:10px;background:#f6c9c9;background-image:repeating-linear-gradient(135deg,rgba(192,57,43,.6) 0 2px,transparent 2px 6px)}
+.tailt{position:absolute;top:10px;font-size:10px;color:var(--red);font-weight:600;white-space:nowrap}
+.flag{position:absolute;top:4px;width:2px;height:28px;background:#1e2a33}
+.today{position:absolute;top:0;bottom:0;width:2px;background:var(--orange);z-index:2;pointer-events:none}
+.ev{position:absolute;top:10px;font-size:13px}
+/* sheet */
+.sheet{position:fixed;left:0;right:0;bottom:0;max-height:85vh;overflow:auto;background:#fff;border-radius:16px 16px 0 0;z-index:50;padding:14px 14px 30px;box-shadow:0 -4px 20px rgba(0,0,0,.2);transform:translateY(105%);transition:transform .2s}
+.sheet.on{transform:none}
+.shade{position:fixed;inset:0;background:rgba(0,0,0,.3);z-index:40;display:none}
+.shade.on{display:block}
+.kv{display:flex;padding:7px 0;border-bottom:1px solid var(--line);font-size:14px}
+.kv b{width:110px;flex:none;color:var(--grey);font-weight:500}
+.kv span{flex:1;white-space:pre-wrap}
+.grab{width:40px;height:4px;border-radius:2px;background:#ccd3da;margin:-4px auto 10px}
+</style>
+</head>
+<body>
+<header>
+  <img src="icon-192.png" alt="">
+  <div class="t"><b id="htitle">PST Monitor</b><small id="hsub">—</small></div>
+  <button id="bsync" title="Refresh">⟳</button>
+  <button id="bmenu" title="Menu">☰</button>
+</header>
+<main id="main"></main>
+<nav id="nav">
+  <button data-v="today" class="on"><span>🏠</span>Today</button>
+  <button data-v="gantt"><span>📊</span>Gantt</button>
+  <button data-v="tasks"><span>✅</span>Tasks</button>
+  <button data-v="projects"><span>📁</span>Projects</button>
+</nav>
+<div class="shade" id="shade"></div>
+<div class="sheet" id="sheet"></div>
+<script src="app.js"></script>
+</body>
+</html>
