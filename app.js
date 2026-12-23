@@ -31,6 +31,11 @@ const diff = (a, b) => Math.round((a - b) / 86400000);
 const iso = d => d ? `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}` : "";
 const WD = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"], MO = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 const fmt = d => d ? `${WD[d.getDay()]} ${String(d.getDate()).padStart(2, "0")} ${MO[d.getMonth()]}` : "—";
+function loadStatuses() {      // v2.10: task statuses are editable in the PC app
+  const l = DATA && DATA.settings && DATA.settings.lists && DATA.settings.lists.taskStatuses;
+  if (!Array.isArray(l)) return;
+  l.forEach(r => { STATUSES[r.key || ""] = [r.icon || "⚪", r.label || "", r.color || "#AEB8C2", !!r.waiting]; });
+}
 const st = k => STATUSES[k.status || ""] || STATUSES[""];
 
 function span(k) {
@@ -58,6 +63,7 @@ function sText(k, short) {
 
 // ---------------------------------------------------------------- state
 let DATA = LS.get("pst.data", null), SYNCED = LS.get("pst.synced", ""), USER = null;
+loadStatuses();
 let CFG = LS.get("pst.cfg", {gist: ""});
 (() => { const m = location.hash.match(/g=([0-9a-f]{20,})/i); if (m && m[1] !== CFG.gist) { CFG = {gist: m[1]}; LS.set("pst.cfg", CFG); } if (m) history.replaceState(null, "", location.pathname); })();
 let VIEW = "today", ERR = "";
@@ -114,7 +120,7 @@ async function sync(manual) {
       throw new Error("GitHub is busy (too many refreshes) — try again in a few minutes");
     } else throw new Error("GitHub " + r.status);
     const {txt, updated} = await decryptBlob(blob, pw);
-    DATA = JSON.parse(txt);
+    DATA = JSON.parse(txt); loadStatuses();
     SYNCED = updated || new Date().toISOString();
     try { localStorage.setItem("pst.data", txt); } catch (e) {}
     LS.set("pst.synced", SYNCED);
