@@ -197,10 +197,34 @@ function section(title, list, cls, extra) {
   return `<h3 class="${cls || ""}">${title} (${list.length})</h3><div class="card">${list.map(k => taskRow(k, extra && extra(k))).join("")}</div>`;
 }
 
+// v2.23: today's plan (picked tasks with hours + meetings), 🅿 when-free tasks kept out of the daily lists
+const ISO = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+const isMeeting = k => k.jobType === "Meeting" || !!k.time;
+const freeProj = () => new Set(projects().filter(p => p.flow && p.flow.whenFree).map(p => p.code));
+const isFree = (k, fp) => !k.done && !k.pulled && (k.whenFree || (fp || freeProj()).has(k.project));
+const onToday = k => { const td = ISO(TODAY()); if (k.done) return false; if (isMeeting(k)) return k.due === td; return !!k.today && k.today <= td; };
+const peopleOf = k => [k.person || "—", ...(k.team || [])];
+function planHtml(ts, mine) {
+  const all = visibleTasks().filter(onToday);
+  const list = all.filter(k => !mine || peopleOf(k).includes(me()) );
+  if (!list.length) return "";
+  const load = {};
+  all.forEach(k => (isMeeting(k) ? peopleOf(k) : [k.person || "—"]).forEach(p => load[p] = (load[p] || 0) + (+k.hrs || 0)));
+  const chips = Object.entries(load).filter(([p]) => !mine || p === me()).sort((a, b) => b[1] - a[1])
+    .map(([p, h]) => `<span class="pill" style="background:${h > 8 ? "#FDECEC" : "#EEF2F8"};color:${h > 8 ? "#C00000" : "#1F3864"}">${E(p)} ${h}/8 h</span>`).join(" ");
+  list.sort((a, b) => (a.time ? 0 : 1) - (b.time ? 0 : 1) || String(a.time || "").localeCompare(String(b.time || "")));
+  return `<h3>📌 Today's plan (${list.length})</h3><div class="card"><div style="padding:6px 4px">🕗 ${chips}</div>` +
+    list.map(k => taskRow(k, (k.time ? `🕙 ${E(k.time)}${k.endTime ? "–" + E(k.endTime) : ""}` + (k.where ? " · " + E(k.where) : "") : "") +
+      (!k.time && k.hrs ? `${k.hrs} h` : "") + (!k.time && k.today && k.today < ISO(TODAY()) ? " · ↩ left over" : ""))).join("") + `</div>`;
+}
+
 function todayHtml() {
   const t = TODAY();
   const mine = UI.scope === "me" || !seeAll();
-  const ts = visibleTasks().filter(k => !k.done && (!mine || (k.person || "") === me()));
+  const fp = freeProj();
+  const allOpen = visibleTasks().filter(k => !k.done && (!mine || (k.person || "") === me()));
+  const freeList = allOpen.filter(k => isFree(k, fp));
+  const ts = allOpen.filter(k => !isFree(k, fp) && !onToday(k) && !(isMeeting(k) && k.due < ISO(t)));
   const by = (a, b) => (span(a)[1] || 9e15) - (span(b)[1] || 9e15);
   const chase = ts.filter(followDue);
   const late = ts.filter(isLate).sort(by);
@@ -212,17 +236,19 @@ function todayHtml() {
   let h = `<div class="card" style="display:flex;justify-content:space-between;align-items:center"><div><b style="font-size:17px">${fmt(t)} ${t.getFullYear()}</b><div class="muted">${ts.length} open · ${late.length} late · ${waiting.length} waiting</div></div>`;
   if (seeAll()) h += `<div class="chips" style="padding:0"><button class="chip ${mine ? "on" : ""}" data-scope="me">Mine</button><button class="chip ${mine ? "" : "on"}" data-scope="all">Everyone</button></div>`;
   h += `</div>`;
+  h += planHtml(ts, mine);
   h += section("🔔 Chase today", chase, "", k => k.ref ? "ref " + E(k.ref) : "");
   h += section("⚠ Late", late, "late");
   h += section("📌 Deadline today", today, "orange");
   h += section("▶ Big tasks to work on now", work, "", k => { const [s, d] = span(k); return `day ${diff(t, s) + 1}/${diff(d, s) + 1}`; });
   h += section("⏳ Coming up — 14 days", soon);
   h += section("⏸ Waiting / blocked", waiting.filter(k => !followDue(k)));
+  h += section("🅿 When free", freeList);
   if (deliveries.length && seeAll()) {
     h += `<h3>🚚 Planned deliveries (30 days)</h3><div class="card">` + deliveries.map(([d, p]) =>
       `<div class="row" data-p="${E(p.code)}"><div class="ic">🚚</div><div class="m"><div class="x ${d < t ? "late" : ""}">PST-${E(p.code)} ${E(p.name)}</div><div class="s">${E(custName(p.customerNo))} · ${fmt(d)} · ${E(p.status)}</div></div></div>`).join("") + `</div>`;
   }
-  if (!ts.length) h += `<div class="card muted">Nothing open 🎉</div>`;
+  if (!ts.length && !freeList.length) h += `<div class="card muted">Nothing open 🎉</div>`;
   return h;
 }
 
