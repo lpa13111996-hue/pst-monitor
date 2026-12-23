@@ -1,6 +1,6 @@
 // PST Monitor service worker: keeps the app itself on the phone so it opens offline.
 // Data is NOT cached here (the app keeps the last copy in localStorage).
-const CACHE = "pst-monitor-v3";
+const CACHE = "pst-monitor-v4";
 const FILES = ["./", "index.html", "app.js", "manifest.webmanifest", "icon-192.png", "icon-512.png"];
 
 self.addEventListener("install", e => {
