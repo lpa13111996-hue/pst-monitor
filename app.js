@@ -15,6 +15,7 @@ const OPEN = ["Enquiry", "RFQ", "Quotation", "PO Received", "Design", "Procureme
 // ---------------------------------------------------------------- task logic (same as the PC app)
 const STATUSES = {
   "": ["⚪", "Not started", "#AEB8C2", false],
+  scheduled: ["🗓", "Scheduled", "#9AA9BA", false],
   progress: ["🔵", "In progress", "#3B7DD8", false],
   workshop: ["🔧", "Workshop doing", "#3E9E5A", false],
   w_supplier: ["⏸", "Waiting supplier reply", "#8E6CC8", true],
