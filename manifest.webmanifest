@@ -1,7 +1,7 @@
 {
   "name": "PST Monitor",
   "short_name": "PST Monitor",
-  "description": "PST Project Manager — phone view (read only, works offline)",
+  "description": "PST Project Manager — today's work on the phone (works offline)",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
