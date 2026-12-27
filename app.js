@@ -1,6 +1,7 @@
-/* PST Monitor — phone view of the PST Project Manager data (read only).
+/* PST Monitor — phone view of the PST Project Manager data (today's work, small changes).
  * Reads an ENCRYPTED copy of pst_projects.json that the PC app uploads to GitHub (secret gist),
  * keeps the last copy on the phone so it works offline, signs in with the PST app users.
+ * Changes made here go back encrypted in this phone's own file; the PC app checks and applies them.
  */
 "use strict";
 const $ = s => document.querySelector(s);
@@ -67,11 +68,13 @@ let DATA = LS.get("pst.data", null), SYNCED = LS.get("pst.synced", ""), USER = n
 loadStatuses();
 let CFG = LS.get("pst.cfg", {gist: ""});
 (() => { const m = location.hash.match(/g=([0-9a-f]{20,})/i); if (m && m[1] !== CFG.gist) { CFG = {gist: m[1]}; LS.set("pst.cfg", CFG); } if (m) history.replaceState(null, "", location.pathname); })();
-let VIEW = "today", ERR = "";
-const UI = LS.get("pst.ui", {scope: "me", people: [], range: 14, group: "person", tfilter: "open"});
+let VIEW = "today", ERR = "", EFF = null, HOL = null;
+let PEND = LS.get("pst.pend", []), REFUSED = LS.get("pst.refused", []);
+const DEV = LS.get("pst.dev", "") || (() => { const d = [...crypto.getRandomValues(new Uint8Array(4))].map(b => b.toString(16).padStart(2, "0")).join(""); LS.set("pst.dev", d); return d; })();
+const UI = {scope: "me", tfilter: "open", ...LS.get("pst.ui", {})};
 const saveUI = () => LS.set("pst.ui", UI);
 
-const tasks = () => (DATA?.tasks || []);
+const tasks = () => EFF || (EFF = overlay());          // PC data + the changes of this phone the PC has not taken yet
 const projects = () => (DATA?.projects || []);
 const proj = c => projects().find(p => p.code === c);
 const custName = no => (DATA?.customers || []).find(c => String(c.no) === String(no))?.name || "";
@@ -85,7 +88,7 @@ const seeAll = () => ["Admin", "Engineer", "Purchasing"].includes(role());
 const seeCost = () => ["Admin", "Engineer"].includes(role());
 const me = () => USER?.person || "";
 function visibleTasks() {
-  return tasks().filter(k => seeAll() || (k.person || "") === me());
+  return tasks().filter(k => seeAll() || peopleOf(k).includes(me()));
 }
 
 // ---------------------------------------------------------------- data: encrypted copy on GitHub (uploaded by the PC app)
@@ -109,7 +112,9 @@ async function sync(manual) {
   $("#bsync").textContent = "…";
   try {
     let blob;
-    const r = await fetch(`https://api.github.com/gists/${CFG.gist}?t=${Date.now()}`, {cache: "no-store", headers: {Accept: "application/vnd.github+json"}});
+    const get = h => fetch(`https://api.github.com/gists/${CFG.gist}?t=${Date.now()}`, {cache: "no-store", headers: {Accept: "application/vnd.github+json", ...h}});
+    let r = await get(phoneKey() ? {Authorization: "Bearer " + phoneKey()} : {});
+    if (r.status === 401) r = await get({});                          // the key was removed on GitHub: reading still works
     if (r.ok) {
       const g = await r.json();
       const f = g.files && g.files["pst_data.json"];
@@ -121,7 +126,7 @@ async function sync(manual) {
       throw new Error("GitHub is busy (too many refreshes) — try again in a few minutes");
     } else throw new Error("GitHub " + r.status);
     const {txt, updated} = await decryptBlob(blob, pw);
-    DATA = JSON.parse(txt); loadStatuses();
+    DATA = JSON.parse(txt); EFF = HOL = null; loadStatuses(); settle();
     SYNCED = updated || new Date().toISOString();
     try { localStorage.setItem("pst.data", txt); } catch (e) {}
     LS.set("pst.synced", SYNCED);
@@ -133,6 +138,7 @@ async function sync(manual) {
   }
   $("#bsync").textContent = "⟳";
   render();
+  push();
 }
 
 // ---------------------------------------------------------------- PST app sign-in (same users / roles as the PC app)
@@ -154,13 +160,126 @@ function checkUser() {
   USER = u || null;
 }
 
+// ---------------------------------------------------------------- working days (same rule as the PC: Mon–Fri, not a holiday)
+const H = () => { if (!HOL) HOL = new Set((DATA?.settings?.lists?.holidays || []).map(x => String(x).trim().slice(0, 10))); return HOL; };
+const isWork = d => d.getDay() % 6 !== 0 && !H().has(iso(d));
+function nextWork(d) { let n = 0; while (!isWork(d) && n++ < 60) d = addDays(d, 1); return d; }
+function workLen(a, b) { let n = 0; for (let d = a, i = 0; d <= b && i < 800; d = addDays(d, 1), i++) if (isWork(d)) n++; return Math.max(1, n); }
+function endFor(s, n) { let d = s; while (n-- > 1) d = nextWork(addDays(d, 1)); return d; }
+function nextMon() { const t = TODAY(); return nextWork(addDays(t, 7 - ((t.getDay() + 6) % 7))); }
+function datesFor(k, s, n) {
+  const e = endFor(s, n), o = {due: iso(e), start: n > 1 ? iso(s) : "", days: diff(e, s) + 1};
+  if (k.today && s > TODAY()) o.today = "";                       // it was picked for today's plan: not any more
+  return o;
+}
+
+// ---------------------------------------------------------------- changes made on this phone
+// Every change goes into PEND, shows at once, is sent (encrypted) to this phone's own file, and leaves PEND
+// when the PC has answered (DATA.phoneApplied). Nothing is lost without internet.
+const phoneKey = () => DATA?.phoneKey || "";
+const canSend = () => !!phoneKey() && !!USER?.login;
+const canTouch = k => !canSend() ? null : seeAll() ? "full" : peopleOf(k).includes(me()) && me() ? "status" : null;   // like the PC app
+const uid = () => hex(crypto.getRandomValues(new Uint8Array(6)));
+const savePend = () => { LS.set("pst.pend", PEND); EFF = null; };
+function applyTo(k, c) {
+  for (const f in c.set || {}) k[f] = c.set[f][1];
+  if (c.set && c.set.status) {
+    if (STATUSES[k.status || ""]?.[3]) { k.since = k.since || c.at.slice(0, 10); k.followUp = k.followUp || iso(addDays(D(c.at) || TODAY(), 2)); } else k.since = k.followUp = "";
+  }
+  if (c.note) k.note = ((k.note || "") + "\n" + c.note).trim();
+  k._p = true;
+}
+function overlay() {
+  const l = (DATA?.tasks || []).slice();
+  for (const c of PEND) {
+    if (c.new) { if (!l.some(k => k.id === c.new.id)) l.push({...c.new, _p: true}); continue; }
+    const i = l.findIndex(k => k.id === c.task); if (i < 0) continue;
+    l[i] = {...l[i]}; applyTo(l[i], c);
+  }
+  return l;
+}
+function change(id, fields, msg, note) {
+  const k = tasks().find(x => x.id === id); if (!k || !canTouch(k)) return;
+  const set = {};
+  for (const f in fields) { const o = k[f] ?? (f === "done" ? false : ""); if (o !== fields[f]) set[f] = [o, fields[f]]; }
+  if (!Object.keys(set).length && !note) return;
+  const c = {id: "C-" + uid(), at: new Date().toISOString(), by: USER.login, task: id, set};
+  if (note) c.note = note;
+  queue(c, msg);
+}
+const finish = id => { closeSheet(); change(id, {done: true, doneAt: iso(TODAY())}, "Done ✓"); };
+function addTask(f) {
+  const n = new Date(), z = x => String(x).padStart(2, "0");
+  const id = `T-${String(n.getFullYear()).slice(2)}${z(n.getMonth() + 1)}${z(n.getDate())}${z(n.getHours())}${z(n.getMinutes())}${z(n.getSeconds())}-${uid().slice(0, 4)}`;
+  queue({id: "C-" + uid(), at: n.toISOString(), by: USER.login, new: {id, ...f, person: seeAll() ? f.person : me(), created: iso(TODAY()), status: "", done: false}}, "Task saved");
+}
+let SENDT = 0, SNACKT = 0;
+function queue(c, msg) {
+  PEND.push(c); savePend(); render();
+  snack(msg, () => undo(c));
+  clearTimeout(SENDT); SENDT = setTimeout(push, 6000);            // a moment for Undo, then it goes out
+}
+function undo(c) {
+  const mine = PEND.find(x => x.id === c.id);
+  if (mine && !mine.sent && !PUSHING) { PEND = PEND.filter(x => x.id !== c.id); savePend(); }
+  else if (c.new) { PEND.push({id: "C-" + uid(), at: new Date().toISOString(), by: USER.login, task: c.new.id, set: {done: [false, true]}, note: "Not needed (undone on the phone)"}); savePend(); push(); }
+  else {
+    const set = {}; for (const f in c.set) set[f] = [c.set[f][1], c.set[f][0]];
+    if (Object.keys(set).length) { PEND.push({id: "C-" + uid(), at: new Date().toISOString(), by: USER.login, task: c.task, set}); savePend(); push(); }
+  }
+  render(); $("#snack").classList.remove("on");
+  if ($("#sheet").classList.contains("on") && c.task) taskSheet(c.task);
+}
+function snack(msg, fn) {
+  $("#snack").innerHTML = `<span>${E(msg)}</span><button>Undo</button>`; $("#snack").classList.add("on");
+  $("#snack button").onclick = fn;
+  clearTimeout(SNACKT); SNACKT = setTimeout(() => $("#snack").classList.remove("on"), 6000);
+}
+async function encryptText(txt, password) {
+  const gz = await new Response(new Blob([txt]).stream().pipeThrough(new CompressionStream("gzip"))).arrayBuffer();
+  const salt = crypto.getRandomValues(new Uint8Array(16)), iv = crypto.getRandomValues(new Uint8Array(12)), iter = 200000;
+  const key0 = await crypto.subtle.importKey("raw", new TextEncoder().encode(password), "PBKDF2", false, ["deriveKey"]);
+  const key = await crypto.subtle.deriveKey({name: "PBKDF2", hash: "SHA-256", salt, iterations: iter}, key0, {name: "AES-GCM", length: 256}, false, ["encrypt"]);
+  const ct = new Uint8Array(await crypto.subtle.encrypt({name: "AES-GCM", iv}, key, gz));
+  let b = ""; for (let i = 0; i < ct.length; i += 8192) b += String.fromCharCode(...ct.subarray(i, i + 8192));
+  return JSON.stringify({v: 1, iter, salt: hex(salt), iv: hex(iv), ct: btoa(b), updated: new Date().toISOString()});
+}
+let PUSHING = false;
+async function push() {
+  const pw = LS.get("pst.dpw", "");
+  if (PUSHING || !PEND.some(c => !c.sent) || !phoneKey() || !pw || !navigator.onLine) return;
+  PUSHING = true; clearTimeout(SENDT);
+  const ids = PEND.map(c => c.id);
+  try {
+    const blob = await encryptText(JSON.stringify({v: 1, dev: DEV, changes: PEND.map(({sent, ...c}) => c)}), pw);
+    const r = await fetch(`https://api.github.com/gists/${CFG.gist}`, {method: "PATCH", headers: {Accept: "application/vnd.github+json", Authorization: "Bearer " + phoneKey()},
+      body: JSON.stringify({files: {[`phone_${DEV}.json`]: {content: blob}}})});
+    if (!r.ok) throw new Error([401, 403, 404].includes(r.status) ? "the phone key does not work any more. Make a new one on the PC: 📱 Phone app" : "GitHub " + r.status);
+    PEND.forEach(c => { if (ids.includes(c.id)) c.sent = true; });
+    savePend(); ERR = "";
+  } catch (e) { ERR = "Not sent yet: " + (e.message === "Failed to fetch" ? "no internet" : e.message); }
+  PUSHING = false; render();
+}
+function settle() {                                                  // the PC has answered: take those changes out
+  const done = DATA?.phoneApplied || {};
+  for (const c of PEND) {
+    const a = done[c.id]; if (!a || a.r === "ok") continue;
+    REFUSED.push({text: c.new ? c.new.text : (DATA.tasks || []).find(k => k.id === c.task)?.text || "Task", why: a.r});
+  }
+  PEND = PEND.filter(c => !done[c.id]); savePend(); LS.set("pst.refused", REFUSED);
+}
+
 // ---------------------------------------------------------------- rendering
+const updatedText = () => SYNCED ? "updated " + new Date(SYNCED).toLocaleString([], {day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit"}) : "not synced yet";
 function render() {
-  $("#hsub").textContent = (USER?.name ? USER.name + " · " : "") + (SYNCED ? "updated " + new Date(SYNCED).toLocaleString([], {day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit"}) : "not synced yet");
+  EFF = null;
+  $("#htitle").textContent = {month: "Next 5 weeks", projects: "Projects", tasks: "Find a task", ask: "Ask Claude", settings: "Settings"}[VIEW] || fmt(TODAY());
+  $("#hsub").textContent = (USER?.name ? USER.name + " · " : "") + updatedText();
   document.querySelectorAll("nav button").forEach(b => b.classList.toggle("on", b.dataset.v === VIEW));
   const m = $("#main");
+  $("#plus").classList.toggle("on", !!(DATA && USER && canSend() && ["today", "month"].includes(VIEW)));
   if (!CFG.gist) { m.innerHTML = setupHtml(true); bindSetup(); return; }
-  if (!LS.get("pst.dpw", "") && !DATA) {
+  if (!LS.get("pst.dpw", "")) {
     m.innerHTML = (ERR ? `<div class="banner err">${E(ERR)}</div>` : "") +
       `<div class="card"><b>Data password</b><p class="muted">The password you chose in the PC app (📱 Phone app). You type it only once on this phone.</p>
        <input id="dpw" type="password" placeholder="data password"><button class="btn" id="bdpw">Open data</button></div>`;
@@ -174,188 +293,124 @@ function render() {
     return;
   }
   if (!USER) { m.innerHTML = loginHtml(); bindLogin(); return; }
-  const banner = ERR ? `<div class="banner ${navigator.onLine ? "err" : ""}">${E(ERR)}</div>` : "";
-  m.innerHTML = banner + ({today: todayHtml, gantt: ganttHtml, tasks: tasksHtml, projects: projectsHtml, ask: askHtml, settings: () => setupHtml(false)}[VIEW] || todayHtml)();
+  m.innerHTML = bannersHtml() + ({today: todayHtml, month: monthHtml, tasks: tasksHtml, projects: projectsHtml, ask: askHtml, settings: () => setupHtml(false)}[VIEW] || todayHtml)();
   bindCommon();
-  if (VIEW === "gantt") scrollGanttToToday();
   if (VIEW === "settings") bindSetup();
   if (VIEW === "ask") bindAsk();
 }
+function bannersHtml() {
+  let h = "";
+  if (ERR) h += `<div class="banner ${navigator.onLine ? "err" : ""}">${E(ERR)}</div>`;
+  if (REFUSED.length) h += `<div class="banner err">${REFUSED.map(r => `<b>${E(r.text)}</b>: ${E(r.why)}`).join("<br>")}<br><button class="chip" id="bref" style="margin-top:6px">OK</button></div>`;
+  const un = PEND.filter(c => !c.sent).length, se = PEND.length - un;
+  if (un) h += `<div class="banner">📤 ${un} change${un > 1 ? "s" : ""} to send${navigator.onLine ? "" : ", when there is internet"}</div>`;
+  if (se) h += `<div class="banner">⏳ ${se} change${se > 1 ? "s" : ""} sent, waiting for the PC</div>`;
+  if (!phoneKey() && VIEW === "today") h += `<div class="banner">👁 Look only. To change tasks here, add the phone key on the PC: 📱 Phone app.</div>`;
+  return h;
+}
 
-function taskRow(k, extra) {
-  const p = k.project ? `<span class="pill">PST-${E(k.project)}</span>` : "";
-  const late = isLate(k), ss = shouldStart(k);
-  const cls = late ? "late" : (ss ? "orange" : "");
-  const [s, d] = span(k);
-  let when = d ? (late ? `${diff(TODAY(), d)}d late · ${fmt(d)}` : `deadline ${fmt(d)}`) : "no date";
-  if (s && d && s < d) when += ` · from ${fmt(s)}`;
+// ---- small pieces
+const COLORS = ["#1F3864", "#2A8F9D", "#B5482A", "#8E6CC8", "#3E9E5A", "#7A6A3A", "#A33A6B", "#4A6FA5"];
+const initials = n => { const w = String(n || "?").trim().split(/\s+/); return (w.length > 1 ? w[0][0] + w[1][0] : w[0].slice(0, 2)).toUpperCase(); };
+function avatar(n) { const i = people().indexOf(n); return `<span class="av" style="background:${n ? COLORS[(i < 0 ? 0 : i) % COLORS.length] : "#9AA7B3"}">${E(initials(n))}</span>`; }
+const nDays = n => `${n} day${n === 1 ? "" : "s"}`;
+function whenText(k) {
+  const t = TODAY(), [s, d] = span(k);
+  if (!d) return "no date";
+  if (d < t) return `${nDays(diff(t, d))} late`;
+  const n = workLen(s, d);
+  if (n < 2) return +d === +t ? "1 day" : fmt(d);
+  if (s <= t) return `Day ${Math.max(1, workLen(s, t))} of ${n} · to ${WD[d.getDay()]} ${d.getDate()}`;
+  return `${nDays(n)} · ${fmt(s)} → ${fmt(d)}`;
+}
+function card(k, who) {
+  const t = TODAY(), [s, d] = span(k);
+  const cls = isWaiting(k) ? "pu" : isLate(k) ? "red" : (+d === +t || onToday(k) ? "am" : "gr");
+  const p = proj(k.project), n = d ? workLen(s, d) : 1;
+  const bits = [who ? E(k.person || "nobody") : "", k.project ? `PST-${E(k.project)}${p && p.name ? " " + E(p.name) : ""}` : "", (k.time ? `🕙 ${E(k.time)}${k.endTime ? "–" + E(k.endTime) : ""}` : ""),
+    k.hrs && !k.time ? `${E(k.hrs)} h` : "", isWaiting(k) || k.status === "progress" || k.status === "workshop" ? E(sIcon(k) + " " + sText(k, true)) : ""].filter(Boolean);
+  const bar = d && !k.done && s <= t && t <= d && n > 1 ? `<div class="pbar"><u style="width:${Math.round(100 * workLen(s, t) / n)}%"></u></div>` : "";
+  return `<div class="c ${k.done ? "dn" : cls}" data-k="${E(k.id)}"><div class="m"><b>${followDue(k) ? "🔔 " : ""}${E(k.text)}</b><i class="${isLate(k) ? "late" : ""}">${E(whenText(k))}${k._p ? " · ⏳" : ""}</i>${bits.length ? `<i>${bits.join(" · ")}</i>` : ""}${bar}</div>` +
+    (canTouch(k) ? `<button class="k" data-done="${E(k.id)}" aria-label="Done">✓</button>` : "") + `</div>`;
+}
+function taskRow(k) {
   return `<div class="row" data-k="${E(k.id)}"><div class="ic">${followDue(k) ? "🔔" : E(sIcon(k))}</div><div class="m">
-    <div class="x ${cls}">${p}${E(k.text)}</div>
-    <div class="s">${E(k.person || "—")} · <span style="color:${st(k)[2]}">${E(sText(k, true))}</span> · ${E(when)}${extra ? " · " + extra : ""}${ss ? ' · <b class="orange">should have started</b>' : ""}</div></div></div>`;
+    <div class="x ${isLate(k) ? "late" : ""}">${E(k.text)}</div>
+    <div class="s">${E(k.person || "—")} · ${E(k.done ? "done" : whenText(k))}</div></div></div>`;
 }
-function section(title, list, cls, extra) {
-  if (!list.length) return "";
-  return `<h3 class="${cls || ""}">${title} (${list.length})</h3><div class="card">${list.map(k => taskRow(k, extra && extra(k))).join("")}</div>`;
-}
+const sec = (title, l, cls, who) => l.length ? `<h3 class="${cls || ""}">${title}<span>${l.length}</span></h3>` + l.map(k => card(k, who)).join("") : "";
+const fold = (id, title, l, who) => l.length ? `<details data-fold="${id}" ${UI["f_" + id] ? "open" : ""}><summary>${title}<span>${l.length} ▾</span></summary>${l.map(k => card(k, who)).join("")}</details>` : "";
+const segHtml = () => seeAll() ? `<div class="seg"><button data-scope="me" class="${UI.scope === "me" ? "on" : ""}">🙋 Me</button><button data-scope="all" class="${UI.scope === "me" ? "" : "on"}">👥 Everyone</button></div>` : "";
 
-// v2.23: today's plan (picked tasks with hours + meetings), 🅿 when-free tasks kept out of the daily lists
-const ISO = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+// ---- what belongs to today (whenFree projects stay out of the daily lists)
 const isMeeting = k => k.jobType === "Meeting" || !!k.time;
 const freeProj = () => new Set(projects().filter(p => p.flow && p.flow.whenFree).map(p => p.code));
-const isFree = (k, fp) => !k.done && !k.pulled && (k.whenFree || (fp || freeProj()).has(k.project));
-const onToday = k => { const td = ISO(TODAY()); if (k.done) return false; if (isMeeting(k)) return k.due === td; return !!k.today && k.today <= td; };
-const peopleOf = k => [k.person || "—", ...(k.team || [])];
-function planHtml(ts, mine) {
-  const all = visibleTasks().filter(onToday);
-  const list = all.filter(k => !mine || peopleOf(k).includes(me()) );
-  if (!list.length) return "";
-  const load = {};
-  all.forEach(k => (isMeeting(k) ? peopleOf(k) : [k.person || "—"]).forEach(p => load[p] = (load[p] || 0) + (+k.hrs || 0)));
-  const chips = Object.entries(load).filter(([p]) => !mine || p === me()).sort((a, b) => b[1] - a[1])
-    .map(([p, h]) => `<span class="pill" style="background:${h > 8 ? "#FDECEC" : "#EEF2F8"};color:${h > 8 ? "#C00000" : "#1F3864"}">${E(p)} ${h}/8 h</span>`).join(" ");
-  list.sort((a, b) => (a.time ? 0 : 1) - (b.time ? 0 : 1) || String(a.time || "").localeCompare(String(b.time || "")));
-  return `<h3>📌 Today's plan (${list.length})</h3><div class="card"><div style="padding:6px 4px">🕗 ${chips}</div>` +
-    list.map(k => taskRow(k, (k.time ? `🕙 ${E(k.time)}${k.endTime ? "–" + E(k.endTime) : ""}` + (k.where ? " · " + E(k.where) : "") : "") +
-      (!k.time && k.hrs ? `${k.hrs} h` : "") + (!k.time && k.today && k.today < ISO(TODAY()) ? " · ↩ left over" : ""))).join("") + `</div>`;
+const isFree = (k, fp) => !k.done && !k.pulled && (k.whenFree || fp.has(k.project));
+const onToday = k => { const td = iso(TODAY()); if (k.done) return false; if (isMeeting(k)) return k.due === td; return !!k.today && k.today <= td; };
+const peopleOf = k => [k.person || "", ...(k.team || [])];
+const byDate = (a, b) => (a.time ? 0 : 1) - (b.time ? 0 : 1) || String(a.time || "").localeCompare(String(b.time || "")) || (span(a)[1] || 9e15) - (span(b)[1] || 9e15);
+function split(list) {
+  const t = TODAY(), fp = freeProj(), g = {late: [], today: [], more: [], chase: [], waiting: [], next: [], nodate: [], free: []};
+  for (const k of [...list].sort(byDate)) {
+    if (k.done) continue;
+    const [s, d] = span(k);
+    if (isFree(k, fp)) g.free.push(k);
+    else if (isLate(k)) { if (!isMeeting(k)) g.late.push(k); }
+    else if (followDue(k)) g.chase.push(k);
+    else if (isWaiting(k)) g.waiting.push(k);
+    else if (onToday(k) || +d === +t) g.today.push(k);
+    else if (!d) g.nodate.push(k);
+    else if (s <= t) g.more.push(k);
+    else g.next.push(k);
+  }
+  g.now = [...g.late, ...g.today, ...g.chase, ...g.more];
+  return g;
 }
 
 function todayHtml() {
-  const t = TODAY();
-  const mine = UI.scope === "me" || !seeAll();
-  const fp = freeProj();
-  const allOpen = visibleTasks().filter(k => !k.done && (!mine || (k.person || "") === me()));
-  const freeList = allOpen.filter(k => isFree(k, fp));
-  const ts = allOpen.filter(k => !isFree(k, fp) && !onToday(k) && !(isMeeting(k) && k.due < ISO(t)));
-  const by = (a, b) => (span(a)[1] || 9e15) - (span(b)[1] || 9e15);
-  const chase = ts.filter(followDue);
-  const late = ts.filter(isLate).sort(by);
-  const today = ts.filter(k => +span(k)[1] === +t);
-  const work = ts.filter(k => { const [s, d] = span(k); return s && s <= t && t < d; }).sort(by);
-  const soon = ts.filter(k => { const d = span(k)[1]; return d && d > t && d <= addDays(t, 14); }).sort(by);
-  const waiting = ts.filter(isWaiting);
-  const deliveries = projects().filter(p => OPEN.includes(p.status)).map(p => [D(p.plannedDelivery), p]).filter(([d]) => d && d >= addDays(t, -7) && d <= addDays(t, 30)).sort((a, b) => a[0] - b[0]);
-  let h = `<div class="card" style="display:flex;justify-content:space-between;align-items:center"><div><b style="font-size:17px">${fmt(t)} ${t.getFullYear()}</b><div class="muted">${ts.length} open · ${late.length} late · ${waiting.length} waiting</div></div>`;
-  if (seeAll()) h += `<div class="chips" style="padding:0"><button class="chip ${mine ? "on" : ""}" data-scope="me">Mine</button><button class="chip ${mine ? "" : "on"}" data-scope="all">Everyone</button></div>`;
-  h += `</div>`;
-  h += planHtml(ts, mine);
-  h += section("🔔 Chase today", chase, "", k => k.ref ? "ref " + E(k.ref) : "");
-  h += section("⚠ Late", late, "late");
-  h += section("📌 Deadline today", today, "orange");
-  h += section("▶ Big tasks to work on now", work, "", k => { const [s, d] = span(k); return `day ${diff(t, s) + 1}/${diff(d, s) + 1}`; });
-  h += section("⏳ Coming up — 14 days", soon);
-  h += section("⏸ Waiting / blocked", waiting.filter(k => !followDue(k)));
-  h += section("🅿 When free", freeList);
-  if (deliveries.length && seeAll()) {
-    h += `<h3>🚚 Planned deliveries (30 days)</h3><div class="card">` + deliveries.map(([d, p]) =>
-      `<div class="row" data-p="${E(p.code)}"><div class="ic">🚚</div><div class="m"><div class="x ${d < t ? "late" : ""}">PST-${E(p.code)} ${E(p.name)}</div><div class="s">${E(custName(p.customerNo))} · ${fmt(d)} · ${E(p.status)}</div></div></div>`).join("") + `</div>`;
+  if (UI.scope !== "me" && seeAll()) return segHtml() + everyoneHtml();
+  const g = split(visibleTasks().filter(k => peopleOf(k).includes(me())));
+  let h = segHtml() + sec("Late", g.late, "late") + sec("Finish today", g.today) + sec("🔔 Ask again today", g.chase) + sec("Continue, more days", g.more);
+  if (!g.now.length) h += `<div class="empty">👍<b>Nothing left for today</b></div>`;
+  return h + fold("wait", "⏸ Waiting for others", g.waiting) + fold("next", "Coming next", g.next) + fold("nodate", "No date", g.nodate) + fold("free", "When free", g.free);
+}
+function everyoneHtml() {
+  const names = [me(), ...people().filter(p => p !== me())].filter(Boolean);
+  if (visibleTasks().some(k => !k.done && !k.person)) names.push("");
+  let h = "", none = [];
+  const rows = names.map(n => [n, split(visibleTasks().filter(k => peopleOf(k).includes(n)))]);
+  for (const [n, g] of rows) {
+    if (!g.now.length) { if (n) none.push(n); continue; }
+    const open = (UI.open || []).includes(n), l = open ? g.now : g.now.slice(0, 3), bad = g.late.length;
+    h += `<div class="pp"><div class="n">${avatar(n)}${E(n || "Nobody yet")}<span class="${bad ? "bad" : "ok"}">${g.now.length} task${g.now.length > 1 ? "s" : ""}${bad ? ` · ${bad} late` : ""}</span></div>` +
+      l.map(k => `<div class="li" data-k="${E(k.id)}"><em>${isLate(k) ? "🔴" : isWaiting(k) ? "⏸" : g.more.includes(k) ? "⚪" : "🟡"}</em><p>${E(k.text)}${k.project ? ` · ${E(k.project)}` : ""}</p><s>${E((k.time ? k.time + " · " : "") + whenText(k))}</s></div>`).join("") +
+      (g.now.length > 3 ? `<button class="more" data-open="${E(n)}">${open ? "Show less ▴" : `Show ${g.now.length - 3} more ▾`}</button>` : "") + `</div>`;
   }
-  if (!ts.length && !freeList.length) h += `<div class="card muted">Nothing open 🎉</div>`;
-  return h;
+  if (!h) h = `<div class="empty">👍<b>Nobody has a task for today</b></div>`;
+  return h + (none.length ? `<div class="pp quiet">Nothing today: ${none.map(E).join(", ")}</div>` : "");
 }
 
-function ganttHtml() {
-  const t = TODAY();
-  const n = UI.range;
-  const start = addDays(t, -((t.getDay() + 6) % 7) - (n >= 28 ? 7 : 0));
-  const days = Array.from({length: n}, (_, i) => addDays(start, i));
-  const end = days[days.length - 1];
-  const DW = n <= 7 ? 46 : (n <= 14 ? 34 : 24), LW = 132;
-  let ts = visibleTasks().filter(k => {
-    if (UI.people.length && !UI.people.includes(k.person || "(none)")) return false;
-    const [s, d] = span(k);
-    if (!d) return !k.done;
-    if (k.done) return d >= start && s <= end;
-    return s <= end || d <= end;
-  });
-  ts.sort((a, b) => (span(a)[0] || 9e15) - (span(b)[0] || 9e15));
-  const groups = new Map();
-  ts.forEach(k => { const g = UI.group === "project" ? (k.project || "") : (k.person || "(none)"); if (!groups.has(g)) groups.set(g, []); groups.get(g).push(k); });
-  const W = LW + n * DW;
-  const x = d => LW + diff(d, start) * DW;
-  let h = `<div class="chips">` + [7, 14, 28, 56].map(r => `<button class="chip ${UI.range === r ? "on" : ""}" data-range="${r}">${{7: "Week", 14: "2 weeks", 28: "Month", 56: "2 months"}[r]}</button>`).join("") +
-    `<button class="chip ${UI.group === "person" ? "on" : ""}" data-group="person">By person</button><button class="chip ${UI.group === "project" ? "on" : ""}" data-group="project">By project</button></div>`;
-  if (seeAll()) h += `<div class="chips"><button class="chip ${UI.people.length ? "" : "on"}" data-person="__all">Everybody</button>` +
-    [me(), ...people().filter(p => p !== me())].filter(Boolean).map(p => `<button class="chip ${UI.people.includes(p) ? "on" : ""}" data-person="${E(p)}">${p === me() ? "🙋 " : ""}${E(p)}</button>`).join("") + `</div>`;
-  h += `<div class="gwrap" id="gwrap"><div class="gin" style="width:${W}px">`;
-  h += `<div class="ghead"><div class="gcorner" style="width:${LW}px">${MO[start.getMonth()]} ${start.getFullYear()}</div>` +
-    days.map(d => `<div class="gday ${+d === +t ? "td" : (d.getDay() % 6 === 0 ? "we" : "")}" style="width:${DW}px">${DW >= 34 ? WD[d.getDay()].slice(0, 2) : WD[d.getDay()][0]}<br>${d.getDate() === 1 ? MO[d.getMonth()] : d.getDate()}</div>`).join("") + `</div>`;
-  // shading for weekends / today (full height)
-  let bg = "";
-  days.forEach(d => { if (d.getDay() % 6 === 0 || +d === +t) bg += `<div class="gbg" style="left:${x(d)}px;width:${DW}px;background:${+d === +t ? "#fff4e3" : "#f5f7f9"}"></div>`; });
-  let rows = "";
-  // project dates row
-  if (seeAll()) {
-    const ev = projects().filter(p => OPEN.includes(p.status)).flatMap(p => [["🚚", D(p.plannedDelivery), p], ["📌", D(p.requiredDate), p]]).filter(([, d]) => d && d >= start && d <= end);
-    if (ev.length) rows += `<div class="grow"><div class="glab" style="width:${LW}px"><div class="a" style="color:#a35400;font-weight:600">🚚📌 Project dates</div></div>` +
-      ev.map(([i, d, p]) => `<div class="ev" data-p="${E(p.code)}" style="left:${x(d) + DW / 2 - 8}px">${i}</div>`).join("") + `</div>`;
+function monthHtml() {
+  const t = TODAY(), first = addDays(t, -((t.getDay() + 6) % 7)), fp = freeProj(), all = UI.scope !== "me" && seeAll();
+  const ts = visibleTasks().filter(k => !k.done && span(k)[1] && !isFree(k, fp) && (all || peopleOf(k).includes(me())));
+  const on = d => ts.filter(k => { const [s, e] = span(k); return s <= d && d <= e; });
+  const sel = D(UI.day) && D(UI.day) >= first && D(UI.day) <= addDays(first, 34) ? D(UI.day) : t;
+  let h = segHtml() + `<div class="cal">` + ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].map(x => `<div class="hd">${x}</div>`).join("");
+  for (let i = 0; i < 35; i++) {
+    const d = addDays(first, i), n = on(d).length;
+    h += `<button data-day="${iso(d)}" class="${+d === +t ? "td" : isWork(d) ? "" : "we"} ${+d === +sel ? "sel" : ""} ${d < t ? "old" : ""}">${d.getDate() === 1 || !i ? `<small>${MO[d.getMonth()]}</small> ` : ""}${d.getDate()}<em>${n ? "● " + n : "&nbsp;"}</em></button>`;
   }
-  for (const [g, ks] of groups) {
-    const lab = UI.group === "project" ? (g ? `PST-${g} ${proj(g)?.name || ""}` : "No project") : g;
-    const late = ks.filter(isLate).length, wait = ks.filter(isWaiting).length;
-    rows += `<div class="grow grp"><div class="glab" style="width:${LW}px;display:block"><div class="a">${E(lab)}</div><div class="b" style="font-weight:400">${ks.filter(k => !k.done).length} open${late ? ` · <b class="late">${late} late</b>` : ""}${wait ? ` · ${wait} waiting` : ""}</div></div></div>`;
-    for (const k of ks) {
-      const [s, d] = span(k);
-      const sub = UI.group === "project" ? (k.person || "—") : (k.project ? "PST-" + k.project : "");
-      rows += `<div class="grow" data-k="${E(k.id)}"><div class="glab" style="width:${LW}px"><div class="a ${isLate(k) ? "late" : ""}">${followDue(k) ? "🔔" : E(sIcon(k))} ${E(k.text)}</div><div class="b">${E(sub)} · ${E(sText(k, true))}</div></div>`;
-      if (!d) { rows += `<div style="padding:10px 8px;font-size:11px;color:#9aa3a9">no deadline</div></div>`; continue; }
-      const a = s < start ? start : s, b = d > end ? end : d;
-      if (isLate(k)) {
-        const ta = addDays(d, 1) < start ? start : addDays(d, 1), tb = t > end ? end : t;
-        if (ta <= tb) rows += `<div class="tail" style="left:${x(ta)}px;width:${(diff(tb, ta) + 1) * DW}px"></div><div class="tailt" style="left:${x(tb) + DW + 3}px">${diff(t, d)}d late</div>`;
-      }
-      if (b >= start && a <= end && a <= b) {
-        const cls = ["bar", isWaiting(k) ? "str" : "", k.done ? "done" : "", shouldStart(k) ? "ol" : ""].join(" ");
-        const col = st(k)[2];
-        const label = isWaiting(k) || k.status === "workshop" ? sText(k, true) : (k.status === "progress" && k.pct ? `${k.pct}% ` : "") + k.text;
-        rows += `<div class="${cls}" style="left:${x(a) + 1}px;width:${Math.max(6, (diff(b, a) + 1) * DW - 2)}px;background-color:${isWaiting(k) ? col + "88" : col}">${E(label)}</div>`;
-        if (d <= end) rows += `<div class="flag" style="left:${x(d) + DW - 2}px;background:${isLate(k) ? "#C0392B" : "#1e2a33"}"></div>`;
-      } else if (d < start && !isLate(k)) {
-        rows += `<div style="padding:10px 8px;font-size:11px;color:#9aa3a9">◀ ${fmt(d)}</div>`;
-      } else if (s > end) {
-        rows += `<div style="position:absolute;right:6px;top:10px;font-size:11px;color:#9aa3a9">starts ${fmt(s)} ▶</div>`;
-      }
-      rows += `</div>`;
-    }
-  }
-  if (!ts.length) rows += `<div class="grow"><div class="glab" style="width:${W}px;color:#9aa3a9">Nothing to show</div></div>`;
-  const tl = (+t >= +start && +t <= +end) ? `<div class="today" style="left:${x(t) + DW / 2}px"></div>` : "";
-  h += `<div style="position:relative">${bg}${rows}${tl}</div></div></div>`;
-  h += `<p class="muted">Tap a bar for details · striped = waiting · red tail = late · orange outline = should have started · 🔔 = chase</p>`;
-  return h;
-}
-function scrollGanttToToday() {
-  const w = $("#gwrap"); if (!w) return;
-  const n = UI.range, DW = n <= 7 ? 46 : (n <= 14 ? 34 : 24);
-  const t = TODAY(), start = addDays(t, -((t.getDay() + 6) % 7) - (n >= 28 ? 7 : 0));
-  w.scrollLeft = Math.max(0, diff(t, start) * DW - 2 * DW);
+  const l = on(sel).sort(byDate);
+  return h + `</div><h3>${fmt(sel)}${H().has(iso(sel)) ? " · holiday" : ""}<span>${l.length}</span></h3>` + (l.map(k => card(k, all)).join("") || `<div class="empty"><b>Nothing planned</b></div>`);
 }
 
 function tasksHtml() {
-  const t = TODAY();
-  const f = UI.tfilter;
-  let ts = visibleTasks().filter(k => {
-    if (UI.people.length && !UI.people.includes(k.person || "(none)")) return false;
-    if (f === "done") return k.done;
-    if (k.done) return false;
-    if (f === "late") return isLate(k);
-    if (f === "waiting") return isWaiting(k);
-    if (f === "chase") return followDue(k);
-    return true;
-  });
   const q = (UI.q || "").toLowerCase();
-  if (q) ts = ts.filter(k => (k.text + " " + k.project + " " + k.person + " " + (k.note || "") + " " + (k.waitingOn || "") + " " + (proj(k.project)?.name || "")).toLowerCase().includes(q));
-  ts.sort((a, b) => (span(a)[1] || 9e15) - (span(b)[1] || 9e15));
-  let h = `<input id="q" placeholder="🔍 search task, project, supplier…" value="${E(UI.q || "")}" style="margin-bottom:8px">`;
-  h += `<div class="chips">` + [["open", "Open"], ["late", "⚠ Late"], ["waiting", "⏸ Waiting"], ["chase", "🔔 Chase"], ["done", "✓ Done"]].map(([k, l]) => `<button class="chip ${f === k ? "on" : ""}" data-tf="${k}">${l}</button>`).join("") + `</div>`;
-  if (seeAll()) h += `<div class="chips"><button class="chip ${UI.people.length ? "" : "on"}" data-person="__all">Everybody</button>` +
-    [me(), ...people().filter(p => p !== me())].filter(Boolean).map(p => `<button class="chip ${UI.people.includes(p) ? "on" : ""}" data-person="${E(p)}">${p === me() ? "🙋 " : ""}${E(p)}</button>`).join("") + `</div>`;
-  if (f === "done") return h + section("✓ Done", ts.reverse().slice(0, 80));
-  const wk = addDays(t, 6 - ((t.getDay() + 6) % 7));
-  const g = {late: [], today: [], week: [], later: [], nodate: []};
-  ts.forEach(k => { const d = span(k)[1]; if (!d) g.nodate.push(k); else if (d < t) g.late.push(k); else if (+d === +t) g.today.push(k); else if (d <= wk) g.week.push(k); else g.later.push(k); });
-  h += section("⚠ Late", g.late, "late") + section("📌 Today", g.today, "orange") + section("This week", g.week) + section("Later", g.later) + section("No date", g.nodate);
-  if (!ts.length) h += `<div class="card muted">No tasks</div>`;
-  return h;
+  const ts = visibleTasks().filter(k => !!k.done === (UI.tfilter === "done") && (!q || (k.text + " " + k.project + " " + k.person + " " + (k.note || "") + " " + (k.waitingOn || "") + " " + (proj(k.project)?.name || "")).toLowerCase().includes(q))).sort(byDate);
+  if (UI.tfilter === "done") ts.sort((a, b) => String(b.doneAt || "").localeCompare(String(a.doneAt || "")));
+  return `<input id="q" placeholder="🔍 task, project, name…" value="${E(UI.q || "")}"><div class="chips">` +
+    [["open", "Open"], ["done", "✓ Done"]].map(([k, l]) => `<button class="chip ${(UI.tfilter === "done") === (k === "done") ? "on" : ""}" data-tf="${k}">${l}</button>`).join("") + `</div>` +
+    (ts.slice(0, 100).map(k => card(k, true)).join("") || `<div class="empty"><b>No tasks</b></div>`);
 }
 
 function projectsHtml() {
@@ -374,7 +429,7 @@ function projectsHtml() {
     const late = open.filter(isLate).length;
     return `<div class="row" data-p="${E(p.code)}"><div class="ic">${p.priority === "High" ? "🔴" : (p.priority === "Low" ? "⚪" : "🟠")}</div><div class="m">
       <div class="x">PST-${E(p.code)} ${E(p.name)}</div>
-      <div class="s">${E(custName(p.customerNo))} · <b>${E(p.status)}</b>${d ? ` · 🚚 <span class="${d < t ? "late" : ""}">${fmt(d)}</span>` : ""}${open.length ? ` · ${open.length} tasks` : ""}${late ? ` · <span class="late">${late} late</span>` : ""}${p.waitingOn ? ` · ⏸ ${E(p.waitingOn)}` : ""}</div></div></div>`;
+      <div class="s">${E(custName(p.customerNo))} · <b>${E(p.status)}</b>${d ? ` · 🚚 <span class="${d < t ? "late" : ""}">${fmt(d)}</span>` : ""}${open.length ? ` · ${open.length} task${open.length > 1 ? "s" : ""}` : ""}${late ? ` · <span class="late">${late} late</span>` : ""}${p.waitingOn ? ` · ⏸ ${E(p.waitingOn)}` : ""}</div></div></div>`;
   }).join("") + `</div>`;
   return h;
 }
@@ -475,32 +530,84 @@ function bindAsk() {
 }
 
 // ---------------------------------------------------------------- detail sheets
-function openSheet(html) { $("#sheet").innerHTML = `<div class="grab"></div>` + html; $("#sheet").classList.add("on"); $("#shade").classList.add("on"); $("#sheet").scrollTop = 0; bindSheet(); }
-function closeSheet() { $("#sheet").classList.remove("on"); $("#shade").classList.remove("on"); }
+function openSheet(html) { document.body.classList.add("insheet"); const top = $("#sheet").classList.contains("on") ? $("#sheet").scrollTop : 0; $("#sheet").innerHTML = `<div class="grab"></div>` + html; $("#sheet").classList.add("on"); $("#shade").classList.add("on"); $("#sheet").scrollTop = top; bindSheet(); }
+function closeSheet() { document.body.classList.remove("insheet"); $("#sheet").classList.remove("on"); $("#shade").classList.remove("on"); $("#sheet").scrollTop = 0; }
 const kv = (k, v) => v ? `<div class="kv"><b>${k}</b><span>${v}</span></div>` : "";
-function taskSheet(id) {
-  const k = tasks().find(x => x.id === id); if (!k) return;
-  const p = proj(k.project);
-  const [s, d] = span(k);
+const pickBtn = (id, on, label, val) => `<label class="b ${on ? "on" : ""}">${label}<input type="date" id="${id}" value="${val || ""}"></label>`;
+const stepper = n => `<div class="step"><button data-n="-1" ${n < 2 ? "disabled" : ""}>−</button><b>${nDays(n)}</b><button data-n="1">+</button></div>`;
+const whoHtml = cur => `<div class="who">` + [me(), ...people().filter(p => p !== me())].filter(Boolean).map(p => `<button class="${p === cur ? "on" : ""}" data-who="${E(p)}">${avatar(p)}${p === me() ? "Me" : E(p)}</button>`).join("") + `</div>`;
+let SHOW = "";                                      // which part of the task sheet is unfolded: "wait" / "who" / "note"
+
+function taskSheet(id, show) {
+  const k = tasks().find(x => x.id === id); if (!k) { closeSheet(); return; }
+  SHOW = show === undefined ? "" : show;
+  const p = proj(k.project), [s, d] = span(k), t = TODAY(), n = d ? workLen(s, d) : 1, lv = canTouch(k), tm = nextWork(addDays(t, 1)), mon = nextMon();
+  const cur = d ? iso(s) : "";
+  let h = `<h2>${E(k.text)}</h2><div class="sub">${p ? `PST-${E(p.code)} ${E(p.name)}` : k.project ? "PST-" + E(k.project) : "No project"}</div>
+    <div class="sub ${isLate(k) ? "late" : ""}">${d ? (+s === +d ? fmt(d) : `${fmt(s)} → ${fmt(d)}`) + " · " + (isLate(k) || (n > 1 && s <= t) ? E(whenText(k).replace(/ · to .*/, "")) : nDays(n)) : "No date"}</div>`;
+  if (lv && k.done) h += `<button class="big" data-undone>↩ Not done, open it again</button>`;
+  else if (lv) {
+    h += `<button class="big g" data-fin>✓ Done</button>
+      <div class="r"><button class="b ${k.status === "progress" ? "on" : ""}" data-st="progress">🔵 Working</button><button class="b ${isWaiting(k) || SHOW === "wait" ? "on" : ""}" data-show="wait">⏸ Waiting</button></div>`;
+    if (SHOW === "wait") h += `<div class="lab">Waiting for what?</div><div class="wrap">` + Object.entries(STATUSES).filter(([, v]) => v[3]).map(([key, v]) => `<button class="b ${k.status === key ? "on" : ""}" data-st="${E(key)}">${E(v[0])} ${E(SHORT[key] && key !== "waiting" ? SHORT[key] : v[1])}</button>`).join("") + `</div>`;
+    if (lv === "full") h += `<div class="lab">Move it to</div><div class="r"><button class="b ${cur === iso(tm) ? "on" : ""}" data-move="${iso(tm)}">${+tm === +addDays(t, 1) ? "Tomorrow" : fmt(tm)}</button>` +
+      (+mon === +tm ? `<button class="b ${cur === iso(t) ? "on" : ""}" data-move="${iso(t)}">Today</button>` : `<button class="b ${cur === iso(mon) ? "on" : ""}" data-move="${iso(mon)}">Next Mon</button>`) + pickBtn("pdate", false, "📅 Pick", cur) + `</div>
+      <div class="lab">How many days</div>${stepper(n)}
+      <div class="lab">Who</div>` + (SHOW === "who" ? whoHtml(k.person) : `<button class="b wide" data-show="who">${avatar(k.person)} ${E(k.person || "Nobody yet")}<span>Change ›</span></button>`);
+    h += `<div class="lab">Note</div>` + (SHOW === "note" ? `<textarea id="note" rows="3" placeholder="Write a note…"></textarea><button class="big y" data-note>Save note</button>` : `<button class="b wide soft" data-show="note">✏️ Write a note…</button>`);
+  } else h += kv("Person", E(k.person || "—"));
+  h += `<div style="height:12px"></div>` + kv("Status", `${E(sIcon(k))} ${E(sText(k))}`) + (isWaiting(k) && k.followUp ? kv("Ask again", fmt(D(k.followUp))) : "") + kv("Time", k.time ? E(k.time) + (k.endTime ? "–" + E(k.endTime) : "") : "") +
+    kv("Ref", E(k.ref || "")) + kv("ETA", k.eta ? fmt(D(k.eta)) : "") + kv("Notes", E(k.note || "")) +
+    (p && seeAll() ? `<button class="btn sec" data-p="${E(p.code)}">📁 Open project PST-${E(p.code)}</button>` : "") + `<button class="btn sec" data-close>Close</button>`;
+  openSheet(h);
+  const S = q => $("#sheet").querySelector(q), SA = (q, f) => $("#sheet").querySelectorAll(q).forEach(f);
+  SA("[data-show]", b => b.onclick = () => { const x = b.dataset.show === SHOW ? "" : b.dataset.show; taskSheet(id, x); if (x === "note") $("#note").focus(); });
+  if (S("[data-fin]")) S("[data-fin]").onclick = () => finish(id);
+  if (S("[data-undone]")) S("[data-undone]").onclick = () => { change(id, {done: false}, "Open again"); taskSheet(id); };
+  SA("[data-st]", b => b.onclick = () => { const on = b.dataset.st === "progress" && k.status === "progress"; change(id, {status: on ? "" : b.dataset.st}, on ? "Not started" : st({status: b.dataset.st})[1]); taskSheet(id); });
+  const move = x => { change(id, datesFor(k, x, n), "Moved to " + fmt(x)); taskSheet(id); };
+  SA("[data-move]", b => b.onclick = () => move(D(b.dataset.move)));
+  if ($("#pdate")) bindPick("#pdate", x => move(x));
+  SA("[data-n]", b => b.onclick = () => { const m = n + +b.dataset.n; if (m > 0 && m < 200) { change(id, datesFor(k, d ? s : t, m), nDays(m)); taskSheet(id); } });
+  SA("[data-who]", b => b.onclick = () => { change(id, {person: b.dataset.who}, "Given to " + b.dataset.who); taskSheet(id); });
+  if (S("[data-note]")) S("[data-note]").onclick = () => { const v = $("#note").value.trim(); if (v) { change(id, {}, "Note saved", v); taskSheet(id); } };
+}
+function bindPick(sel, fn) {
+  const el = $(sel);
+  el.onclick = () => { try { el.showPicker(); } catch (e) {} };
+  el.onchange = () => { const x = D(el.value); if (x) fn(x); };
+}
+
+let DRAFT = null;
+function newSheet(day) {
   const t = TODAY();
-  let when = d ? `${fmt(s)} → <b>${fmt(d)}</b> (${diff(d, s) + 1} day${+d === +s ? "" : "s"})` : "no deadline";
-  if (isLate(k)) when += ` · <b class="late">${diff(t, d)} days late</b>`;
-  else if (d && !k.done) when += ` · in ${diff(d, t)}d`;
-  openSheet(`<div style="font-size:17px;font-weight:600;color:#1F3864">${E(k.text)}</div>
-    <div class="muted" style="margin:4px 0 8px">${p ? `PST-${E(p.code)} ${E(p.name)} · ${E(custName(p.customerNo))}` : "No project"}</div>
-    ${kv("Status", `${E(sIcon(k))} ${E(sText(k))}`)}
-    ${kv("Person", E(k.person || "—"))}
-    ${kv("Dates", when)}
-    ${shouldStart(k) ? kv("⚠", '<b class="orange">Start date passed — not started</b>') : ""}
-    ${isWaiting(k) ? kv("Waiting on", E(k.waitingOn || "—") + (k.since ? ` · since ${fmt(D(k.since))}` : "")) : ""}
-    ${isWaiting(k) && k.followUp ? kv("Follow up", (followDue(k) ? "🔔 <b>now</b> — " : "") + fmt(D(k.followUp))) : ""}
-    ${kv("Ref", E(k.ref || ""))}${kv("ETA", k.eta ? fmt(D(k.eta)) : "")}
-    ${kv("Job type", E(k.jobType || ""))}
-    ${kv("Note", E(k.note || ""))}
-    ${kv("Changed", k.changedBy ? E(k.changedBy) + " · " + E(String(k.changedAt || "").slice(0, 16).replace("T", " ")) + " UTC" : "")}
-    ${p && seeAll() ? `<button class="btn sec" data-p="${E(p.code)}">📁 Open project PST-${E(p.code)}</button>` : ""}
-    <button class="btn" data-close>Close</button>
-    <p class="muted">To change this task use the PC app (phone view is read only).</p>`);
+  DRAFT = DRAFT || {text: "", person: me(), date: iso(day && day > t ? day : t), n: 1, project: ""};
+  const f = DRAFT, d = D(f.date), tm = nextWork(addDays(t, 1)), full = seeAll();
+  const isT = +d === +t, isTm = +d === +tm;
+  openSheet(`<h2>New task</h2><div class="lab">What</div><input id="ntext" maxlength="200" placeholder="e.g. Collect fittings" value="${E(f.text)}">
+    ${full ? `<div class="lab">Who</div>${whoHtml(f.person)}` : ""}
+    <div class="lab">When</div><div class="r"><button class="b ${isT ? "on" : ""}" data-when="${iso(t)}">Today</button><button class="b ${isTm ? "on" : ""}" data-when="${iso(tm)}">${+tm === +addDays(t, 1) ? "Tomorrow" : fmt(tm)}</button>${pickBtn("ndate", !isT && !isTm, isT || isTm ? "📅 Pick" : "📅 " + fmt(d), f.date)}</div>
+    <div class="lab">How many days</div>${stepper(f.n)}${f.n > 1 ? `<div class="sub" style="text-align:center">${fmt(d)} → ${fmt(endFor(d, f.n))}</div>` : ""}
+    ${full ? `<div class="lab">Project (not a must)</div><select id="nproj"><option value="">No project</option>${projects().filter(p => OPEN.includes(p.status)).map(p => `<option value="${E(p.code)}" ${p.code === f.project ? "selected" : ""}>PST-${E(p.code)} ${E(p.name)}</option>`).join("")}</select>` : ""}
+    <button class="big y" id="nsave">Save task</button><button class="btn sec" id="ncancel">Cancel</button>`);
+  const SA = (q, fn) => $("#sheet").querySelectorAll(q).forEach(fn), again = () => newSheet();
+  $("#ntext").oninput = () => { f.text = $("#ntext").value; };
+  SA("[data-who]", b => b.onclick = () => { f.person = b.dataset.who; again(); });
+  SA("[data-when]", b => b.onclick = () => { f.date = b.dataset.when; again(); });
+  SA("[data-n]", b => b.onclick = () => { f.n = Math.max(1, Math.min(200, f.n + +b.dataset.n)); again(); });
+  bindPick("#ndate", x => { f.date = iso(x); again(); });
+  if ($("#nproj")) $("#nproj").onchange = () => { f.project = $("#nproj").value; };
+  $("#ncancel").onclick = () => { DRAFT = null; closeSheet(); };
+  $("#nsave").onclick = () => {
+    const text = f.text.trim();
+    if (!text) { $("#ntext").classList.add("miss"); $("#ntext").focus(); return; }
+    addTask({text, person: f.person, project: f.project, ...datesFor({}, d, f.n)});
+    DRAFT = null; closeSheet();
+  };
+}
+function menuSheet() {
+  openSheet(`<h2>Menu</h2><button class="b wide" data-go="tasks">🔍 Find a task</button><button class="b wide" data-go="ask">🤖 Ask Claude</button><button class="b wide" data-go="settings">⚙️ Settings</button><button class="btn sec" data-close>Close</button>`);
+  document.querySelectorAll("[data-go]").forEach(b => b.onclick = () => { VIEW = b.dataset.go; closeSheet(); render(); window.scrollTo(0, 0); });
 }
 function projectSheet(code) {
   const p = proj(code); if (!p || !seeAll()) return;
@@ -540,7 +647,7 @@ function bindLogin() {
     const u = (DATA.users || []).find(x => x.login === $("#lu").value);
     if (u && await checkPw($("#lp").value, u.pw)) {
       LS.set("pst.user", {login: u.login, pw: u.pw}); LS.set("pst.lastlogin", u.login);
-      USER = u; if (!seeAll()) UI.people = []; render();
+      USER = u; render();
     } else { $("#lerr").textContent = "Wrong password"; }
   };
   $("#bl").onclick = go; $("#lp").onkeydown = e => { if (e.key === "Enter") go(); };
@@ -567,21 +674,20 @@ function bindSetup() {
 
 // ---------------------------------------------------------------- events
 function bindCommon() {
-  document.querySelectorAll("#main [data-k]").forEach(el => el.onclick = () => taskSheet(el.dataset.k));
-  document.querySelectorAll("#main [data-p]").forEach(el => el.onclick = e => { e.stopPropagation(); projectSheet(el.dataset.p); });
-  document.querySelectorAll("[data-scope]").forEach(el => el.onclick = () => { UI.scope = el.dataset.scope; saveUI(); render(); });
-  document.querySelectorAll("[data-range]").forEach(el => el.onclick = () => { UI.range = +el.dataset.range; saveUI(); render(); });
-  document.querySelectorAll("[data-group]").forEach(el => el.onclick = () => { UI.group = el.dataset.group; saveUI(); render(); });
-  document.querySelectorAll("[data-tf]").forEach(el => el.onclick = () => { UI.tfilter = el.dataset.tf; saveUI(); render(); });
-  document.querySelectorAll("[data-pall]").forEach(el => el.onclick = () => { UI.pall = el.dataset.pall === "1"; saveUI(); render(); });
-  document.querySelectorAll("[data-person]").forEach(el => el.onclick = () => {
-    const p = el.dataset.person;
-    if (p === "__all") UI.people = [];
-    else UI.people = UI.people.includes(p) ? UI.people.filter(x => x !== p) : [...UI.people, p];
-    saveUI(); render();
-  });
-  const q = $("#q"); if (q) q.oninput = () => { UI.q = q.value; const pos = q.selectionStart; render(); const q2 = $("#q"); q2.focus(); q2.setSelectionRange(pos, pos); };
-  const pq = $("#pq"); if (pq) pq.oninput = () => { UI.pq = pq.value; const pos = pq.selectionStart; render(); const q2 = $("#pq"); q2.focus(); q2.setSelectionRange(pos, pos); };
+  const all = (q, f) => document.querySelectorAll("#main " + q).forEach(f);
+  all("[data-k]", el => el.onclick = () => taskSheet(el.dataset.k));
+  all("[data-done]", el => el.onclick = e => { e.stopPropagation(); finish(el.dataset.done); });
+  all("[data-p]", el => el.onclick = e => { e.stopPropagation(); projectSheet(el.dataset.p); });
+  all("[data-scope]", el => el.onclick = () => { UI.scope = el.dataset.scope; saveUI(); render(); });
+  all("[data-day]", el => el.onclick = () => { UI.day = el.dataset.day; saveUI(); render(); });
+  all("[data-open]", el => el.onclick = () => { const n = el.dataset.open, o = UI.open || []; UI.open = o.includes(n) ? o.filter(x => x !== n) : [...o, n]; saveUI(); render(); });
+  all("[data-fold]", el => el.ontoggle = () => { UI["f_" + el.dataset.fold] = el.open; saveUI(); });
+  all("[data-tf]", el => el.onclick = () => { UI.tfilter = el.dataset.tf; saveUI(); render(); });
+  all("[data-pall]", el => el.onclick = () => { UI.pall = el.dataset.pall === "1"; saveUI(); render(); });
+  if ($("#bref")) $("#bref").onclick = () => { REFUSED = []; LS.set("pst.refused", REFUSED); render(); };
+  for (const [id, key] of [["#q", "q"], ["#pq", "pq"]]) {
+    const q = $(id); if (q) q.oninput = () => { UI[key] = q.value; const pos = q.selectionStart; render(); const q2 = $(id); q2.focus(); q2.setSelectionRange(pos, pos); };
+  }
 }
 function bindSheet() {
   document.querySelectorAll("#sheet [data-close]").forEach(el => el.onclick = closeSheet);
@@ -589,22 +695,26 @@ function bindSheet() {
   document.querySelectorAll("#sheet [data-p]").forEach(el => el.onclick = () => projectSheet(el.dataset.p));
 }
 $("#shade").onclick = closeSheet;
+$("#plus").onclick = () => newSheet(VIEW === "month" ? D(UI.day) : null);
 $("#nav").onclick = e => { const b = e.target.closest("button"); if (!b) return; VIEW = b.dataset.v; closeSheet(); render(); window.scrollTo(0, 0); };
 $("#bsync").onclick = () => sync(true);
-$("#bmenu").onclick = () => { VIEW = VIEW === "settings" ? "today" : "settings"; render(); };
+$("#bmenu").onclick = menuSheet;
 window.addEventListener("hashchange", () => {
   const m = location.hash.match(/g=([0-9a-f]{20,})/i);
   if (m) { CFG = {gist: m[1]}; LS.set("pst.cfg", CFG); history.replaceState(null, "", location.pathname); render(); sync(true); }
 });
 window.addEventListener("online", () => sync(false));
 window.addEventListener("offline", () => { ERR = "Offline — showing the last copy"; render(); });
-document.addEventListener("visibilitychange", () => { if (!document.hidden && Date.now() - Date.parse(SYNCED || 0) > 120000) sync(false); });
+document.addEventListener("visibilitychange", () => { if (document.hidden) push(); else if ( Date.now() - Date.parse(SYNCED || 0) > 120000) sync(false); });
 
 // ---------------------------------------------------------------- start
+let LASTASK = Date.now();
 (async () => {
   if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(() => {});
   if (DATA) checkUser();
   render();
   if (CFG.gist && LS.get("pst.dpw", "")) sync(false);
-  setInterval(() => { if (!document.hidden) sync(false); }, 5 * 60000);
+  setInterval(() => { if (document.hidden) return;
+    if (PEND.length || Date.now() - LASTASK > 5 * 60000) { LASTASK = Date.now(); sync(false); }      // waiting for the PC: look every minute
+  }, 60000);
 })();
